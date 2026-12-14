@@ -40,6 +40,7 @@ global {
 //    int days_in_month <- 30;
 //    int day_of_month <- 0;
 	int fishday_scenario <- 5;
+	float beta <- 0.01;
     
     geometry shape <- envelope(shape_file_grid);
     string scenario <- "baseline";
@@ -153,7 +154,7 @@ create cell from: shape_file_grid with: [
 if !empty(my_month_data) {
     current_id_grid <- my_month_data collect each.id_grid;
     current_landing <- my_month_data collect each.landing;
-    current_fishday <- first(my_month_data).fishday;
+    current_fishday <- my_month_data collect each.fishday;
     landing_collected_monthly <- 0.0;
     current_grid_index <- 0;
     grp_done_for_month <- false;
@@ -169,100 +170,213 @@ if !empty(my_month_data) {
 
 reflex move_vessels_daily {
 	if (scenario = "baseline"){
-    ask vessel {
+     ask vessel {
 
-        if (!empty(current_id_grid) and current_grid_index < length(current_id_grid)) {
+        if (!empty(current_id_grid) and
+            current_grid_index < length(current_id_grid)) {
 
-		int next_id <- current_id_grid[current_grid_index];
-		cell target_cell <- cell first_with (int(each.id) = next_id);
+            int next_id <- current_id_grid[current_grid_index];
+            int next_fishday <- current_fishday[current_grid_index];
 
+            cell target_cell <- cell first_with
+                (int(each.id) = next_id);
 
-            if (target_cell != nil) {
-                location <- target_cell.location;
+            harbour home <- harbour first_with
+                (each.name = origin_port);
 
-                if (current_grid_index < length(current_landing)) {
-                    float catch_value <- current_landing[current_grid_index];
+            if (next_fishday <= 0) {
 
-                    landing_collected_monthly <- landing_collected_monthly + catch_value;
+                // Skip grids without fishing days
+                current_grid_index <- current_grid_index + 1;
+                fishdays_in_current_grid <- 0;
 
+            } else if (target_cell != nil and home != nil) {
+
+                if (trip_phase = "departure") {
+
+                    // Move from harbour to fishing grid
+                    location <- target_cell.location;
+
+                    // Collect daily share of observed landings
+                    float catch_value <-
+                        current_landing[current_grid_index]
+                        / float(next_fishday);
+
+                    landing_collected_monthly <-
+                        landing_collected_monthly + catch_value;
+
+                    // Subtract landings from the grid
                     if (landing_m_by_cell_month contains_key string(next_id) and
                         landing_m_by_cell_month[string(next_id)] contains_key current_month) {
 
                         landing_m_by_cell_month[string(next_id)][current_month] <-
                             max([
                                 0.0,
-                                landing_m_by_cell_month[string(next_id)][current_month] - catch_value
+                                landing_m_by_cell_month[string(next_id)][current_month]
+                                - catch_value
                             ]);
                     }
+
+                    trip_phase <- "return";
+
+                } else if (trip_phase = "return") {
+
+                    // Return to origin harbour
+                    location <- home.location;
+
+                    // One fishing day completed
+                    fishdays_in_current_grid <-
+                        fishdays_in_current_grid + 1;
+
+                    fishdays_completed <-
+                        fishdays_completed + 1;
+
+                    // Accumulate GRP for one fishing day
+                    grp_cumulative <-
+                        grp_cumulative + grpest_perday;
+
+                    // Check whether all fishing days
+                    // in this grid have been completed
+                    if (fishdays_in_current_grid >= next_fishday) {
+
+                        current_grid_index <-
+                            current_grid_index + 1;
+
+                        fishdays_in_current_grid <- 0;
+                    }
+
+                    trip_phase <- "departure";
                 }
             }
-
-            current_grid_index <- current_grid_index + 1;
         }
 
-        if (!grp_done_for_month and
-            !empty(current_id_grid) and
-            current_grid_index >= length(current_id_grid)) {
-
-            grp_cumulative <- grp_cumulative + (grpest_perday * current_fishday);
-            grp_done_for_month <- true;
+        // Monthly fishing activity completed
+        if (current_grid_index >= length(current_id_grid)) {
+            trip_phase <- "completed";
         }
     }
 }
 else {
 
-    ask vessel {
+ ask vessel {
+
+        harbour home <- harbour first_with
+            (each.name = origin_port);
 
         if (trip_phase = "departure") {
 
-            if (!empty(current_id_grid)) {
+            // Identify the eligible cells
+            list<int> eligible_ids <- current_id_grid;
 
-                // Visit the next assigned grid cell
-                if (current_grid_index < length(current_id_grid)) {
+            list<cell> eligible_cells <- cell where
+                (eligible_ids contains int(each.id));
 
-                    int next_id <- current_id_grid[current_grid_index];
+            if (!empty(eligible_cells) and home != nil) {
 
-                    cell target_cell <- cell first_with
-                        (int(each.id) = next_id);
+                // DISCRETE CHOICE MODEL
 
-                    if (target_cell != nil) {
-                        location <- target_cell.location;
-                        current_grid_index <- current_grid_index + 1;
-                    }
+                // 1. Calculate systematic utilities
+                list<float> utilities <- eligible_cells collect
+                    (beta * each.current_landing_m);
 
-                } else {
+                // 2. Maximum utility for numerical stability
+                float max_utility <- max(utilities);
 
-                    // All cells visited: return to harbour
-                    harbour home <- harbour first_with
-                        (each.name = origin_port);
+                // 3. Exponentiate utilities
+                list<float> weights <- utilities collect
+                    exp(each - max_utility);
 
-                    if (home != nil) {
+                // 4. Calculate choice probabilities
+                float total_weight <- sum(weights);
 
-                        location <- home.location;
+                list<float> probabilities <- weights collect
+                    (each / total_weight);
 
-                        // One fishday completed
-                        fishdays_completed <- fishdays_completed + 1;
+                // 5. Random selection based on probabilities
+                float random_draw <- rnd(1.0);
+                float cumulative_prob <- 0.0;
 
-                        if (fishdays_completed >= fishday_scenario) {
+                int chosen_index <- length(eligible_cells) - 1;
 
-                            trip_phase <- "completed";
+                loop i from: 0 to: (length(eligible_cells) - 1) {
 
-                        } else {
+                    cumulative_prob <- cumulative_prob
+                        + probabilities[i];
 
-                            // Start the assigned route again
-                            current_grid_index <- 0;
-                        }
+                    if (random_draw <= cumulative_prob) {
+
+                        chosen_index <- i;
+
+                        break;
                     }
                 }
 
+                // 6. Identify selected cell
+                cell target_cell <- eligible_cells[chosen_index];
+
+                // 7. Move to selected fishing cell
+                location <- target_cell.location;
+
+                // 8. Collect landings
+                float catch_value <- min([
+                    lnd_capacity,
+                    target_cell.current_landing_m
+                ]);
+
+                landing_collected_monthly <-
+                    landing_collected_monthly + catch_value;
+
+// from here to veify, it should take based on landing capacity
+
+                // 9. Subtract collected landings
+                string next_id <- target_cell.id;
+
+                if (landing_m_by_cell_month contains_key next_id and
+                    landing_m_by_cell_month[next_id] contains_key current_month) {
+
+                    landing_m_by_cell_month[next_id][current_month] <-
+                        max([
+                            0.0,
+                            landing_m_by_cell_month[next_id][current_month]
+                            - catch_value
+                        ]);
+                }
+
+                // Return during the following cycle
+                trip_phase <- "return";
+
             } else {
 
-                // No assigned grid cells for this month
                 trip_phase <- "completed";
+            }
+
+        } else if (trip_phase = "return") {
+
+            if (home != nil) {
+
+                // Return to origin harbour
+                location <- home.location;
+
+                // Complete one fishday
+                fishdays_completed <- fishdays_completed + 1;
+
+                // Accumulate daily GRP
+                grp_cumulative <- grp_cumulative + grpest_perday;
+
+                // Check monthly fishing effort
+                if (fishdays_completed >= fishday_scenario) {
+
+                    trip_phase <- "completed";
+
+                } else {
+
+                    trip_phase <- "departure";
+                }
             }
         }
     }
 }
+
 }
 
 reflex debug {
@@ -370,7 +484,7 @@ species vessel skills: [moving] {
     list<int> current_id_grid <- [];
     list<float> current_landing <- [];
     int current_grid_index <- 0;
-    int current_fishday <- 0;
+    list<int> current_fishday <- [];
     float grpest_perday <-  0.00 ;
     float grp_cumulative <- 0.0;
     float fuelcost_day <- 0.0; 
@@ -379,6 +493,7 @@ species vessel skills: [moving] {
     int fishdays_completed <- 0;
     string trip_phase <- "departure";
     float lnd_capacity <- 0.0;
+    int fishdays_in_current_grid <- 0;
     
     // Dynamic scale for drawing
     int vl -> (vlength = "VL1218") ? 1 : ((vlength = "VL1824") ? 2 : ((vlength = "VL2440") ? 3 : 1));
@@ -387,9 +502,13 @@ action reset_vessel_data {
     current_id_grid <- [];
     current_landing <- [];
     current_grid_index <- 0;
-    current_fishday <- 0;
+    current_fishday <- [];
     landing_collected_monthly <- 0.0;
     grp_done_for_month <- false;
+    fishdays_in_current_grid <- 0;
+    fishdays_completed <- 0;
+    trip_phase <- "departure";
+    
 }
 
     aspect base {
@@ -407,6 +526,11 @@ experiment surimi type: gui {
     min: 1
     max: 30
     step: 1;
+    
+    parameter "Beta" var: beta
+    min: 0.0
+    max: 0.1
+    step: 0.001;
 	
     output {
         monitor "Current Month" value: current_month;
