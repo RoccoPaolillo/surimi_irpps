@@ -9,9 +9,11 @@ global {
     file shape_file_grid <- shape_file("../includes/grid5km.shp");
     file shape_ports <- shape_file("../includes/harbs_df_sf.shp");
     file shape_sub_grid  <- shape_file("../includes/stecf_fulldata.shp");
+    file price_file <- csv_file("../includes/month_mean_price.csv", ",", true);
 
     // Correct Map Initialization
     map<string, map<string, list<int>>> id_grids_by_vessel <- [];
+    map<string, float> mean_price_by_month <- [];
     map<string, float> grpest_perday_by_length  <- [
     "VL2440" :: 148.9093,
     "VL1824" :: 145.5460,
@@ -37,6 +39,7 @@ global {
     map<string, map<string, float>> landing_m_by_cell_month <- [];
     int current_month_index <- 0;
     string current_month -> months[current_month_index];
+    float current_mean_price -> mean_price_by_month[current_month];
 //    int days_in_month <- 30;
 //    int day_of_month <- 0;
 	int fishday_scenario <- 5;
@@ -46,6 +49,13 @@ global {
     string scenario <- "baseline";
 
     init {
+    	
+ matrix price_data <- matrix(price_file);
+loop i from: 0 to: (price_data.rows -1) {
+	string month_name <- string(price_data[0,i]);
+	float mean_price <- float(price_data[1,i]);
+	mean_price_by_month[month_name] <- mean_price;
+} 
         // 1. Load Grid
 create cell from: shape_file_grid with: [
     id :: string(read("id"))
@@ -165,7 +175,12 @@ if !empty(my_month_data) {
             } 
         }
     }
+    
+   
+    
 }
+
+
 
 
 reflex move_vessels_daily {
@@ -204,6 +219,7 @@ reflex move_vessels_daily {
 
                     landing_collected_monthly <-
                         landing_collected_monthly + catch_value;
+                    revenue_cumulative <- revenue_cumulative + (catch_value * current_mean_price);
 
                     // Subtract landings from the grid
                     if (landing_m_by_cell_month contains_key string(next_id) and
@@ -325,6 +341,7 @@ else {
 
                 landing_collected_monthly <-
                     landing_collected_monthly + catch_value;
+                revenue_cumulative <- revenue_cumulative + (catch_value * current_mean_price);
 
 // from here to veify, it should take based on landing capacity
 
@@ -494,6 +511,8 @@ species vessel skills: [moving] {
     string trip_phase <- "departure";
     float lnd_capacity <- 0.0;
     int fishdays_in_current_grid <- 0;
+    float revenue_cumulative <- 0.0;
+    float revenue_monthly -> landing_collected_monthly * current_mean_price;
     
     // Dynamic scale for drawing
     int vl -> (vlength = "VL1218") ? 1 : ((vlength = "VL1824") ? 2 : ((vlength = "VL2440") ? 3 : 1));
@@ -503,7 +522,7 @@ action reset_vessel_data {
     current_landing <- [];
     current_grid_index <- 0;
     current_fishday <- [];
-    landing_collected_monthly <- 0.0;
+    landing_collected_monthly <- 0.0; 
     grp_done_for_month <- false;
     fishdays_in_current_grid <- 0;
     fishdays_completed <- 0;
@@ -556,7 +575,30 @@ experiment surimi type: gui {
                data "VL1824" value: median((vessel where (each.vlength = "VL1824")) collect each.landing_collected_monthly);
                data "VL2440" value: median((vessel where (each.vlength = "VL2440")) collect each.landing_collected_monthly);
            }
-           }    
+           }
+           
+      display revenue_plot {
+
+    chart "Monthly revenue by vessel length" type: series {
+
+        data "VL1218" value:
+            median((vessel where
+                (each.vlength = "VL1218"))
+                collect each.revenue_monthly);
+
+        data "VL1824" value:
+            median((vessel where
+                (each.vlength = "VL1824"))
+                collect each.revenue_monthly);
+
+        data "VL2440" value:
+            median((vessel where
+                (each.vlength = "VL2440"))
+                collect each.revenue_monthly);
+    }
+}
+           
+          
             
         } 
 }
