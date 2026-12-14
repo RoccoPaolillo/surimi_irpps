@@ -10,6 +10,8 @@ global {
     file shape_ports <- shape_file("../includes/harbs_df_sf.shp");
     file shape_sub_grid  <- shape_file("../includes/stecf_fulldata.shp");
     file price_file <- csv_file("../includes/month_mean_price.csv", ",", true);
+    file energy_cost_file <- csv_file("../includes/gvl_energy_costs.csv", ",", true);
+    
 
     // Correct Map Initialization
     map<string, map<string, list<int>>> id_grids_by_vessel <- [];
@@ -40,6 +42,7 @@ global {
     int current_month_index <- 0;
     string current_month -> months[current_month_index];
     float current_mean_price -> mean_price_by_month[current_month];
+    map<string, float> energy_cost_by_length <- [];
 //    int days_in_month <- 30;
 //    int day_of_month <- 0;
 	int fishday_scenario <- 5;
@@ -55,7 +58,16 @@ loop i from: 0 to: (price_data.rows -1) {
 	string month_name <- string(price_data[0,i]);
 	float mean_price <- float(price_data[1,i]);
 	mean_price_by_month[month_name] <- mean_price;
-} 
+}
+
+matrix energy_data <- matrix(energy_cost_file);
+
+loop i from: 0 to: (energy_data.rows - 1) {
+    string vessel_length <- string(energy_data[1,i]);
+    float energy_cost <- float(energy_data[2,i]);
+    energy_cost_by_length[vessel_length] <- energy_cost;
+}
+ 
         // 1. Load Grid
 create cell from: shape_file_grid with: [
     id :: string(read("id"))
@@ -107,6 +119,7 @@ create cell from: shape_file_grid with: [
                 if !empty(v_data_list) {
                     sub_grid v_data <- first(v_data_list);
                     vlength <- v_data.vessel_length;
+                    energy_cost_day <- energy_cost_by_length[vlength];
                     gear <- v_data.vessel_gear;
                     origin_port <- v_data.vessel_origharbour;
                     grpest_perday <- grpest_perday_by_length[vlength];
@@ -116,7 +129,7 @@ create cell from: shape_file_grid with: [
                 	float shape_param <- gamma_shape_by_length[vlength];
                 	float scale_param <- gamma_scale_by_length[vlength];
                 	
-                	lnd_capacity <- gamma_rnd(shape_param, scale_param);
+                	lnd_capacity <- gamma_rnd(shape_param, scale_param); // * 100;
 
                     harbour home <- harbour first_with (each.name = origin_port);
                     if (home != nil) {
@@ -166,6 +179,7 @@ if !empty(my_month_data) {
     current_landing <- my_month_data collect each.landing;
     current_fishday <- my_month_data collect each.fishday;
     landing_collected_monthly <- 0.0;
+    energy_cost_monthly <- 0.0;
     current_grid_index <- 0;
     grp_done_for_month <- false;
 } else {
@@ -246,6 +260,8 @@ reflex move_vessels_daily {
 
                     fishdays_completed <-
                         fishdays_completed + 1;
+                        energy_cost_monthly <- energy_cost_monthly + energy_cost_day;
+						energy_cost_cumulative <- energy_cost_cumulative + energy_cost_day;
 
                     // Accumulate GRP for one fishing day
                     grp_cumulative <-
@@ -332,6 +348,12 @@ else {
 
                 // 7. Move to selected fishing cell
                 location <- target_cell.location;
+                write name
+    + " | Beta: " + beta
+    + " | Selected landing: " + target_cell.current_landing_m
+    + " | Maximum available: "
+    + max(eligible_cells collect each.current_landing_m)
+    + " | Capacity: " + lnd_capacity;
 
                 // 8. Collect landings
                 float catch_value <- min([
@@ -376,6 +398,8 @@ else {
 
                 // Complete one fishday
                 fishdays_completed <- fishdays_completed + 1;
+                energy_cost_monthly <- energy_cost_monthly + energy_cost_day;
+				energy_cost_cumulative <- energy_cost_cumulative + energy_cost_day;
 
                 // Accumulate daily GRP
                 grp_cumulative <- grp_cumulative + grpest_perday;
@@ -513,6 +537,11 @@ species vessel skills: [moving] {
     int fishdays_in_current_grid <- 0;
     float revenue_cumulative <- 0.0;
     float revenue_monthly -> landing_collected_monthly * current_mean_price;
+    float energy_cost_day <- 0.0;
+    float energy_cost_monthly <- 0.0;
+    float energy_cost_cumulative <- 0.0;
+    float net_revenue_monthly -> revenue_monthly - energy_cost_monthly;
+    float net_revenue_cumulative -> revenue_cumulative - energy_cost_cumulative;
     
     // Dynamic scale for drawing
     int vl -> (vlength = "VL1218") ? 1 : ((vlength = "VL1824") ? 2 : ((vlength = "VL2440") ? 3 : 1));
@@ -523,6 +552,7 @@ action reset_vessel_data {
     current_grid_index <- 0;
     current_fishday <- [];
     landing_collected_monthly <- 0.0; 
+    energy_cost_monthly <- 0.0;
     grp_done_for_month <- false;
     fishdays_in_current_grid <- 0;
     fishdays_completed <- 0;
@@ -548,11 +578,22 @@ experiment surimi type: gui {
     
     parameter "Beta" var: beta
     min: 0.0
-    max: 0.1
+    max: 20.0
     step: 0.001;
 	
     output {
         monitor "Current Month" value: current_month;
+        
+        monitor "Current beta" value: beta;
+
+monitor "Total monthly catch"
+    value: sum(vessel collect each.landing_collected_monthly);
+
+monitor "Total landing capacity"
+    value: sum(vessel collect each.lnd_capacity);
+
+monitor "Depleted cells"
+    value: length(cell where (each.current_landing_m <= 0));
 
        
         display surimi5km type: 2d {
@@ -561,13 +602,23 @@ experiment surimi type: gui {
             species vessel aspect: base;
         }
 
-        display grp_plot {
-            chart "Average GRP by vessel length" type: series {
-                data "VL1218" value: mean((vessel where (each.vlength = "VL1218")) collect each.grp_cumulative);
-                data "VL1824" value: mean((vessel where (each.vlength = "VL1824")) collect each.grp_cumulative);
-                data "VL2440" value: mean((vessel where (each.vlength = "VL2440")) collect each.grp_cumulative);
-            }
-            }
+//        display grp_plot {
+//            chart "Average GRP by vessel length" type: series {
+//                data "VL1218" value: mean((vessel where (each.vlength = "VL1218")) collect each.grp_cumulative);
+//                data "VL1824" value: mean((vessel where (each.vlength = "VL1824")) collect each.grp_cumulative);
+//                data "VL2440" value: mean((vessel where (each.vlength = "VL2440")) collect each.grp_cumulative);
+//            }
+//            }
+
+display landing_availability_plot {
+
+    chart "Total remaining landing availability" type: series {
+
+        data "Available landing" value:
+            sum(cell collect each.current_landing_m)
+            color: #blue;
+    }
+}
          
        display landing_plot {
            chart "Landing monthly" type: series {
