@@ -47,6 +47,10 @@ global {
 //    int day_of_month <- 0;
 	int fishday_scenario <- 5;
 	float beta <- 0.01;
+    // NEW: exploration parameters
+    float exploration_cost <- 5.0;
+    int max_exploration_cells <- 10;
+    float exploration_investment <- 0.5;
     
     geometry shape <- envelope(shape_file_grid);
     string scenario <- "baseline";
@@ -346,40 +350,50 @@ else {
                 // 6. Identify selected cell
                 cell target_cell <- eligible_cells[chosen_index];
 
-                // 7. Move to selected fishing cell
-                location <- target_cell.location;
-                write name
-    + " | Beta: " + beta
-    + " | Selected landing: " + target_cell.current_landing_m
-    + " | Maximum available: "
-    + max(eligible_cells collect each.current_landing_m)
-    + " | Capacity: " + lnd_capacity;
+                // NEW: budget based on net revenue before this trip
+                affordable_cells <- min([max_exploration_cells,
+                    max([0, int(floor(net_revenue_monthly / exploration_cost))])]);
+                exploration_limit <- int(floor(exploration_investment * affordable_cells));
+                explored_cells <- 0;
+                exploration_cost_day <- 0.0;
 
-                // 8. Collect landings
-                float catch_value <- min([
-                    lnd_capacity,
-                    target_cell.current_landing_m
-                ]);
+                float remaining_capacity <- lnd_capacity;
+                float daily_catch <- 0.0;
+                cell current_cell <- target_cell;
+                list<cell> visited_cells <- [];
 
-                landing_collected_monthly <-
-                    landing_collected_monthly + catch_value;
-                revenue_cumulative <- revenue_cumulative + (catch_value * current_mean_price);
+                // Always fish the initial cell, even with zero exploration budget
+                loop while: (current_cell != nil and remaining_capacity > 0.000001) {
+                    location <- current_cell.location;
+                    visited_cells << current_cell;
+                    float catch_value <- min([remaining_capacity,
+                        max([0.0, current_cell.current_landing_m])]);
+                    daily_catch <- daily_catch + catch_value;
+                    remaining_capacity <- max([0.0, remaining_capacity - catch_value]);
+                    string next_id <- current_cell.id;
+                    if (landing_m_by_cell_month contains_key next_id and
+                        landing_m_by_cell_month[next_id] contains_key current_month) {
+                        landing_m_by_cell_month[next_id][current_month] <- max([0.0,
+                            landing_m_by_cell_month[next_id][current_month] - catch_value]);
+                    }
 
-// from here to veify, it should take based on landing capacity
-
-                // 9. Subtract collected landings
-                string next_id <- target_cell.id;
-
-                if (landing_m_by_cell_month contains_key next_id and
-                    landing_m_by_cell_month[next_id] contains_key current_month) {
-
-                    landing_m_by_cell_month[next_id][current_month] <-
-                        max([
-                            0.0,
-                            landing_m_by_cell_month[next_id][current_month]
-                            - catch_value
-                        ]);
+                    // Explore only if capacity and budget remain
+                    if (remaining_capacity <= 0.000001 or explored_cells >= exploration_limit) {
+                        break;
+                    }
+                    list<cell> moore_neighbours <- cell where (
+                        !(visited_cells contains each) and
+                        abs(each.location.x - current_cell.location.x) <= 5001.0 and
+                        abs(each.location.y - current_cell.location.y) <= 5001.0);
+                    if (empty(moore_neighbours)) {
+                        break;
+                    }
+                    current_cell <- one_of(moore_neighbours);
+                    explored_cells <- explored_cells + 1;
+                    exploration_cost_day <- exploration_cost_day + exploration_cost;
                 }
+                landing_collected_monthly <- landing_collected_monthly + daily_catch;
+                revenue_cumulative <- revenue_cumulative + daily_catch * current_mean_price;
 
                 // Return during the following cycle
                 trip_phase <- "return";
@@ -396,10 +410,11 @@ else {
                 // Return to origin harbour
                 location <- home.location;
 
-                // Complete one fishday
+                // Complete one fishday, including actual exploration expenditure
                 fishdays_completed <- fishdays_completed + 1;
-                energy_cost_monthly <- energy_cost_monthly + energy_cost_day;
-				energy_cost_cumulative <- energy_cost_cumulative + energy_cost_day;
+                energy_cost_monthly <- energy_cost_monthly + energy_cost_day + exploration_cost_day;
+                energy_cost_cumulative <- energy_cost_cumulative + energy_cost_day + exploration_cost_day;
+                exploration_cost_day <- 0.0;
 
                 // Accumulate daily GRP
                 grp_cumulative <- grp_cumulative + grpest_perday;
@@ -540,6 +555,11 @@ species vessel skills: [moving] {
     float energy_cost_day <- 0.0;
     float energy_cost_monthly <- 0.0;
     float energy_cost_cumulative <- 0.0;
+    // NEW: vessel-specific exploration state
+    int affordable_cells <- 0;
+    int exploration_limit <- 0;
+    int explored_cells <- 0;
+    float exploration_cost_day <- 0.0;
     float net_revenue_monthly -> revenue_monthly - energy_cost_monthly;
     float net_revenue_cumulative -> revenue_cumulative - energy_cost_cumulative;
     
@@ -547,6 +567,10 @@ species vessel skills: [moving] {
     int vl -> (vlength = "VL1218") ? 1 : ((vlength = "VL1824") ? 2 : ((vlength = "VL2440") ? 3 : 1));
  
 action reset_vessel_data {
+    affordable_cells <- 0;
+    exploration_limit <- 0;
+    explored_cells <- 0;
+    exploration_cost_day <- 0.0;
     current_id_grid <- [];
     current_landing <- [];
     current_grid_index <- 0;
@@ -581,6 +605,9 @@ experiment surimi type: gui {
     max: 20.0
     step: 0.001;
 	
+    parameter "Exploration investment" var: exploration_investment
+        min: 0.0 max: 1.0 step: 0.1;
+
     output {
         monitor "Current Month" value: current_month;
         
