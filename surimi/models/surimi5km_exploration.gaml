@@ -49,7 +49,7 @@ global {
 	float beta <- 0.01;
     // NEW: exploration parameters
     float exploration_cost <- 5.0;
-    int max_exploration_cells <- 100;
+    int max_exploration_cells <- 20;
     float exploration_investment <- 0.5;
     
     geometry shape <- envelope(shape_file_grid);
@@ -133,7 +133,7 @@ create cell from: shape_file_grid with: [
                 	float shape_param <- gamma_shape_by_length[vlength];
                 	float scale_param <- gamma_scale_by_length[vlength];
                 	
-                	lnd_capacity <- gamma_rnd(shape_param, scale_param) * 10; // * 100;
+                	lnd_capacity <- gamma_rnd(shape_param, scale_param); // * 100;
 
                     harbour home <- harbour first_with (each.name = origin_port);
                     if (home != nil) {
@@ -302,7 +302,9 @@ else {
         if (trip_phase = "departure") {
 
             // Identify the eligible cells
-            list<int> eligible_ids <- current_id_grid;
+            list<int> eligible_ids <- remove_duplicates(
+            	current_id_grid + remembered_cells
+            	);
 
             list<cell> eligible_cells <- cell where
                 (eligible_ids contains int(each.id));
@@ -313,7 +315,11 @@ else {
 
                 // 1. Calculate systematic utilities
                 list<float> utilities <- eligible_cells collect
-                    (beta * each.current_landing_m);
+                    (beta * (
+                    	(remembered_landing contains_key int(each.id))
+                    	? remembered_landing[int(each.id)]
+                    	: each.current_landing_m
+                    	));
 
                 // 2. Maximum utility for numerical stability
                 float max_utility <- max(utilities);
@@ -363,13 +369,14 @@ else {
                 list<cell> visited_cells <- [];
 
                 // Always fish the initial cell, even with zero exploration budget
-                loop while: (current_cell != nil and remaining_capacity > 0.000001) {
+                loop while: (current_cell != nil) {
                     location <- current_cell.location;
                     visited_cells << current_cell;
-                    float catch_value <- min([remaining_capacity,
+                    float catch_value <- min([lnd_capacity,
                         max([0.0, current_cell.current_landing_m])]);
+                    int visited_id <- int(current_cell.id);
+                    remembered_landing[visited_id] <- catch_value;
                     daily_catch <- daily_catch + catch_value;
-                    remaining_capacity <- max([0.0, remaining_capacity - catch_value]);
                     string next_id <- current_cell.id;
                     if (landing_m_by_cell_month contains_key next_id and
                         landing_m_by_cell_month[next_id] contains_key current_month) {
@@ -378,7 +385,7 @@ else {
                     }
 
                     // Explore only if capacity and budget remain
-                    if (remaining_capacity <= 0.000001 or explored_cells >= exploration_limit) {
+                    if (explored_cells >= exploration_limit) {
                         break;
                     }
                     list<cell> moore_neighbours <- cell where (
@@ -389,6 +396,10 @@ else {
                         break;
                     }
                     current_cell <- one_of(moore_neighbours);
+                    int discovered_id <- int(current_cell.id);
+                    if (!(remembered_cells contains discovered_id)){
+                    	remembered_cells << discovered_id;
+                    }
                     explored_cells <- explored_cells + 1;
                     exploration_cost_day <- exploration_cost_day + exploration_cost;
                 }
@@ -538,6 +549,8 @@ species vessel skills: [moving] {
     string gear; 
     string origin_port;
     list<int> current_id_grid <- [];
+    list<int> remembered_cells <- [];
+    map<int, float> remembered_landing <- [];
     list<float> current_landing <- [];
     int current_grid_index <- 0;
     list<int> current_fishday <- [];
@@ -604,6 +617,11 @@ experiment surimi type: gui {
     min: 0.0
     max: 20.0
     step: 0.001;
+    
+    parameter "max_cell_exploration" var: max_exploration_cells
+    min: 5
+    max: 30
+    step: 1;
 	
     parameter "Exploration investment" var: exploration_investment
         min: 0.0 max: 1.0 step: 0.1;
