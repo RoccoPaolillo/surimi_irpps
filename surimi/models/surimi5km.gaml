@@ -47,9 +47,15 @@ global {
 //    int day_of_month <- 0;
 	int fishday_scenario <- 5;
 	float beta <- 0.01;
-    // NEW: exploration parameters
-    float exploration_cost <- 5.0;
-    int max_exploration_cells <- 10;
+	float beta_imitation <- 0.0;
+	// exploration
+    map<string, float> fuel_consumption_by_length <- [
+    "VL1218" :: 3.19,
+    "VL1824" :: 5.87,
+    "VL2440" :: 12.15
+	];
+	float exploration_distance <- 5.0;
+    int max_exploration_cells <- 20;
     float exploration_investment <- 0.5;
     
     geometry shape <- envelope(shape_file_grid);
@@ -123,7 +129,7 @@ create cell from: shape_file_grid with: [
                 if !empty(v_data_list) {
                     sub_grid v_data <- first(v_data_list);
                     vlength <- v_data.vessel_length;
-                    energy_cost_day <- energy_cost_by_length[vlength];
+                    energy_cost_day <- 0 ; // energy_cost_by_length[vlength];
                     gear <- v_data.vessel_gear;
                     origin_port <- v_data.vessel_origharbour;
                     grpest_perday <- grpest_perday_by_length[vlength];
@@ -194,10 +200,52 @@ if !empty(my_month_data) {
         }
     }
     
-   
+ if (scenario = "strategies") {
+
+    ask vessel {
+
+        list<int> known_ids <- remove_duplicates(
+            current_id_grid +
+            remembered_cells +
+            imitation_cells +
+            remembered_landing.keys +
+            imitation_landing.keys
+        );
+
+        loop gid over: known_ids {
+
+            string grid_key <- string(gid);
+
+            if (landing_m_by_cell_month contains_key grid_key) {
+
+                if (landing_m_by_cell_month[grid_key]
+                    contains_key current_month) {
+
+                    float empirical_landing <-
+                        landing_m_by_cell_month[grid_key][current_month];
+
+                    // Refresh personal memory
+                    if (remembered_landing contains_key gid) {
+
+                        remembered_landing[gid] <- empirical_landing;
+
+                    } else if (imitation_landing contains_key gid) {
+
+                        // Refresh social memory
+                        imitation_landing[gid] <- empirical_landing;
+
+                    } else {
+
+                        // Initialize expected landing
+                        remembered_landing[gid] <- empirical_landing;
+                    }
+                }
+            }
+        }
+    }
+}  
     
 }
-
 
 
 
@@ -264,7 +312,7 @@ reflex move_vessels_daily {
 
                     fishdays_completed <-
                         fishdays_completed + 1;
-                        energy_cost_monthly <- energy_cost_monthly + energy_cost_day;
+                        energy_cost_monthly <- energy_cost_monthly  + energy_cost_day;
 						energy_cost_cumulative <- energy_cost_cumulative + energy_cost_day;
 
                     // Accumulate GRP for one fishing day
@@ -302,7 +350,9 @@ else {
         if (trip_phase = "departure") {
 
             // Identify the eligible cells
-            list<int> eligible_ids <- current_id_grid;
+            list<int> eligible_ids <- remove_duplicates(
+            	current_id_grid + remembered_cells + imitation_cells
+            	);
 
             list<cell> eligible_cells <- cell where
                 (eligible_ids contains int(each.id));
@@ -312,8 +362,21 @@ else {
                 // DISCRETE CHOICE MODEL
 
                 // 1. Calculate systematic utilities
-                list<float> utilities <- eligible_cells collect
-                    (beta * each.current_landing_m);
+                list<float> utilities <- eligible_cells collect (
+                	beta * (
+                    	(remembered_landing contains_key int(each.id))
+                    	? remembered_landing[int(each.id)]
+                    	: (
+                    		(imitation_landing contains_key int(each.id))
+                    		? imitation_landing[int(each.id)]
+                    		: each.current_landing_m
+                    	))
+                    	+ beta_imitation * (
+                    		(imitation_gaps contains_key int(each.id))
+                    		? imitation_gaps[int(each.id)]
+                    		: 0.0
+                    	)
+                    	);
 
                 // 2. Maximum utility for numerical stability
                 float max_utility <- max(utilities);
@@ -352,24 +415,31 @@ else {
 
                 // NEW: budget based on net revenue before this trip
                 affordable_cells <- min([max_exploration_cells,
-                    max([0, int(floor(net_revenue_monthly / exploration_cost))])]);
+                    max([0, int(floor(net_revenue_cumulative / exploration_cost))])]);
                 exploration_limit <- int(floor(exploration_investment * affordable_cells));
                 explored_cells <- 0;
                 exploration_cost_day <- 0.0;
 
-                float remaining_capacity <- lnd_capacity;
+//                float remaining_capacity <- lnd_capacity;
                 float daily_catch <- 0.0;
                 cell current_cell <- target_cell;
                 list<cell> visited_cells <- [];
+                last_best_cell_id <- -1;
+                last_best_cell_catch <- -1.0;
 
                 // Always fish the initial cell, even with zero exploration budget
-                loop while: (current_cell != nil and remaining_capacity > 0.000001) {
+                loop while: (current_cell != nil) {
                     location <- current_cell.location;
                     visited_cells << current_cell;
-                    float catch_value <- min([remaining_capacity,
+                    float catch_value <- min([lnd_capacity,
                         max([0.0, current_cell.current_landing_m])]);
+                    int visited_id <- int(current_cell.id);
+                    remembered_landing[visited_id] <- catch_value;
+                    if (catch_value > last_best_cell_catch){
+                    	last_best_cell_id <- visited_id;
+                    	last_best_cell_catch <- catch_value;
+                    }
                     daily_catch <- daily_catch + catch_value;
-                    remaining_capacity <- max([0.0, remaining_capacity - catch_value]);
                     string next_id <- current_cell.id;
                     if (landing_m_by_cell_month contains_key next_id and
                         landing_m_by_cell_month[next_id] contains_key current_month) {
@@ -378,7 +448,7 @@ else {
                     }
 
                     // Explore only if capacity and budget remain
-                    if (remaining_capacity <= 0.000001 or explored_cells >= exploration_limit) {
+                    if (explored_cells >= exploration_limit) {
                         break;
                     }
                     list<cell> moore_neighbours <- cell where (
@@ -389,6 +459,10 @@ else {
                         break;
                     }
                     current_cell <- one_of(moore_neighbours);
+                    int discovered_id <- int(current_cell.id);
+                    if (!(remembered_cells contains discovered_id)){
+                    	remembered_cells << discovered_id;
+                    }
                     explored_cells <- explored_cells + 1;
                     exploration_cost_day <- exploration_cost_day + exploration_cost;
                 }
@@ -409,6 +483,7 @@ else {
 
                 // Return to origin harbour
                 location <- home.location;
+                last_return_cycle <- cycle;
 
                 // Complete one fishday, including actual exploration expenditure
                 fishdays_completed <- fishdays_completed + 1;
@@ -435,9 +510,63 @@ else {
 
 }
 
-reflex debug {
-    write "Running cycle " + cycle  + " month " + current_month ;
+reflex imitate_in_port when: (scenario = "strategies") {
+
+    ask (vessel where (each.last_return_cycle = cycle)) {
+
+        imitation_gaps <- [];
+
+        if (beta_imitation > 0.0) {
+
+            string my_name <- name;
+            string my_port <- origin_port;
+            point my_location <- location;
+
+            list<vessel> peers <- vessel where (
+                each.name != my_name and
+                each.origin_port = my_port and
+                each.location = my_location and
+                each.trip_phase != "return" and
+                each.last_return_cycle >= 0
+            );
+
+            float largest_difference <- 0.0;
+            vessel best_peer <- nil;
+
+            // Identify the most successful peer
+            loop peer over: peers {
+
+                float difference <-
+                    peer.last_best_cell_catch
+                    - last_best_cell_catch;
+
+                if (difference > largest_difference) {
+
+                    largest_difference <- difference;
+                    best_peer <- peer;
+                }
+            }
+
+            // Imitate only the most successful cell
+            if (best_peer != nil) {
+
+                int peer_cell_id <- best_peer.last_best_cell_id;
+
+                if (!(imitation_cells contains peer_cell_id)) {
+
+                    imitation_cells << peer_cell_id;
+                }
+
+                imitation_gaps[peer_cell_id] <-
+                    largest_difference;
+
+                imitation_landing[peer_cell_id] <-
+                    best_peer.last_best_cell_catch;
+            }
+        }
+    }
 }
+
 
 reflex update_monthly_data {
 
@@ -538,6 +667,8 @@ species vessel skills: [moving] {
     string gear; 
     string origin_port;
     list<int> current_id_grid <- [];
+    list<int> remembered_cells <- [];
+    map<int, float> remembered_landing <- [];
     list<float> current_landing <- [];
     int current_grid_index <- 0;
     list<int> current_fishday <- [];
@@ -562,6 +693,14 @@ species vessel skills: [moving] {
     float exploration_cost_day <- 0.0;
     float net_revenue_monthly -> revenue_monthly - energy_cost_monthly;
     float net_revenue_cumulative -> revenue_cumulative - energy_cost_cumulative;
+    list<int> imitation_cells <- [];
+    map<int, float> imitation_landing <- [];
+    map<int, float> imitation_gaps <- [];
+    float last_trip_catch <- 0.0;
+    int last_best_cell_id <- -1;
+    float last_best_cell_catch <- -1.0;
+    int last_return_cycle <- -1;
+    float exploration_cost -> fuel_consumption_by_length[vlength] * exploration_distance;
     
     // Dynamic scale for drawing
     int vl -> (vlength = "VL1218") ? 1 : ((vlength = "VL1824") ? 2 : ((vlength = "VL2440") ? 3 : 1));
@@ -604,6 +743,16 @@ experiment surimi type: gui {
     min: 0.0
     max: 20.0
     step: 0.001;
+    
+    parameter "Beta imitation" var: beta_imitation
+    min: 0
+    max: 20
+    step: 0.001;
+    
+    parameter "max_cell_exploration" var: max_exploration_cells
+    min: 5
+    max: 30
+    step: 1;
 	
     parameter "Exploration investment" var: exploration_investment
         min: 0.0 max: 1.0 step: 0.1;
@@ -657,22 +806,22 @@ display landing_availability_plot {
            
       display revenue_plot {
 
-    chart "Monthly revenue by vessel length" type: series {
+    chart "Net revenue by vessel length" type: series {
 
         data "VL1218" value:
             median((vessel where
                 (each.vlength = "VL1218"))
-                collect each.revenue_monthly);
+                collect each.net_revenue_cumulative);
 
         data "VL1824" value:
             median((vessel where
                 (each.vlength = "VL1824"))
-                collect each.revenue_monthly);
+                collect each.net_revenue_cumulative);
 
         data "VL2440" value:
             median((vessel where
                 (each.vlength = "VL2440"))
-                collect each.revenue_monthly);
+                collect each.net_revenue_cumulative);
     }
 }
            
